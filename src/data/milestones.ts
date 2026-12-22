@@ -64,7 +64,7 @@ export const MILESTONES: MilestoneInfo[] = [
     title: "Synchronization and audio controls",
     status: "completed",
     evidence: "UNVERIFIED",
-    note: "Occupancy monitoring, bounded adaptive resampling for drift compensation (30 ms target, 50 ms high-water drop), manual delay, click-track calibration aid and honest latency labels. Controls validated and persisted; audible sync, latency improvement and drift control with real clocks are UNVERIFIED.",
+    note: "Occupancy monitoring, bounded adaptive resampling for drift compensation (18 ms target, 36 ms high-water drop, thresholds scaled by the session rate), manual delay, click-track calibration aid and honest latency labels. Controls validated and persisted; audible sync, latency improvement and drift control with real clocks are UNVERIFIED.",
   },
   {
     id: "7",
@@ -78,7 +78,7 @@ export const MILESTONES: MilestoneInfo[] = [
     title: "Reliability and testing",
     status: "completed",
     evidence: "AUTOMATED",
-    note: "97 unit tests for hardware-independent logic and the manual hardware scenario log in docs/TESTING.md (H-01…H-21). Hardware scenarios not yet performed by the user are left UNVERIFIED; the ≥ 2 h soak test has not been run.",
+    note: "102 unit tests for hardware-independent logic and the manual hardware scenario log in docs/TESTING.md (H-01…H-21). Hardware scenarios not yet performed by the user are left UNVERIFIED; the ≥ 2 h soak test has not been run.",
   },
   {
     id: "9",

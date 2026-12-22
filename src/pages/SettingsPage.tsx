@@ -325,6 +325,10 @@ export function SettingsPage({ status, onLogInfoApplied }: Props) {
                 <StatusRow label="Sample rate" value={`${diagnostics.sampleRate} Hz`} />
                 <StatusRow label="Channels" value={diagnostics.channels} />
                 <StatusRow
+                  label="Software latency target (ring buffer)"
+                  value={`${diagnostics.driftTargetMs} ms`}
+                />
+                <StatusRow
                   label="Master volume"
                   value={`${Math.round(diagnostics.status.masterVolume * 100)}%`}
                 />
@@ -339,7 +343,14 @@ export function SettingsPage({ status, onLogInfoApplied }: Props) {
               </dl>
               <p className="mt-3 text-xs leading-relaxed text-slate-500">
                 Adjust these live on the Audio Sharing page. They are saved when changed and loaded
-                again on the next start.
+                again on the next start. Sharing plays the source at its native sample rate, so
+                earbuds whose mix rate matches get the audio with no rate conversion.
+              </p>
+              <p className="mt-2 text-xs leading-relaxed text-slate-600">
+                Latency note: DuoSound's software adds only its ring target (~18 ms of buffer).
+                Bluetooth A2DP itself adds roughly 100–250 ms on the wireless link plus whatever
+                the earbuds buffer internally, which no Windows app can remove — that part exists
+                with any Bluetooth playback, not just DuoSound.
               </p>
             </>
           ) : (

@@ -28,9 +28,7 @@ use wasapi::{
 };
 
 use super::delay::DelayLine;
-use super::format::{
-    db_fs, frames_to_ms, peak, shared_buffer_hns, CANONICAL_FORMAT_DESC, CHANNELS, SAMPLE_RATE,
-};
+use super::format::{db_fs, format_desc, frames_to_ms_at, peak, shared_buffer_hns, CHANNELS};
 use super::gain::{GainRamp, OutputControl, MAX_DELAY_MS};
 use super::mmcss::{enter_pro_audio, leave_pro_audio};
 use super::ring::SpscRing;
@@ -48,8 +46,9 @@ const MAX_CONSECUTIVE_TIMEOUTS: u32 = 30;
 const LATE_EVENT_GAP_MS: u32 = 25;
 /// Target ring occupancy for a capture-fed output (milliseconds). Small enough
 /// to keep software latency low while absorbing capture/render scheduling
-/// jitter (~one 10 ms engine period at each end).
-pub const DRIFT_TARGET_MS: f64 = 30.0;
+/// jitter (~one 10 ms engine period at each end). 18 ms holds about two
+/// capture periods of buffered frames.
+pub const DRIFT_TARGET_MS: f64 = 18.0;
 /// Preallocated scratch buffers: 16384 frames (341 ms at 48 kHz). WASAPI
 /// shared-mode buffers are far smaller (a few hundred to a few thousand frames).
 pub const SCRATCH_FRAMES: usize = 16_384;
@@ -112,6 +111,9 @@ pub struct OutputMeta {
     pub endpoint_name: String,
     pub bus_label: String,
     pub profile_label: Option<String>,
+    /// Session sample rate this output renders at (the loopback source's
+    /// native rate, or 48 kHz for tone sources and unknown formats).
+    pub session_rate: u32,
 }
 
 /// Where an output thread gets its samples from.
@@ -184,7 +186,7 @@ pub struct OutputStatus {
     pub buffer_ms: Option<f64>,
     pub stream_latency_ms: Option<f64>,
     pub mmcss_registered: bool,
-    pub requested_format: &'static str,
+    pub requested_format: String,
     pub mix_format: Option<String>,
     pub ring_occupancy_frames: Option<u32>,
     pub ring_occupancy_ms: Option<f64>,
@@ -289,7 +291,7 @@ impl OutputShared {
             muted: self.control.muted(),
             delay_ms: self.control.delay_ms(),
             frames_written,
-            seconds_rendered: frames_written as f64 / SAMPLE_RATE as f64,
+            seconds_rendered: frames_written as f64 / self.meta.session_rate as f64,
             underrun_events: self.underrun_events.load(Relaxed),
             zero_filled_frames: self.zero_filled_frames.load(Relaxed),
             event_timeouts: self.event_timeouts.load(Relaxed),
@@ -300,13 +302,14 @@ impl OutputShared {
             max_gap_ms: self.max_gap_ms.load(Relaxed),
             buffer_frames,
             buffer_ms: (buffer_frames > 0)
-                .then(|| buffer_frames as f64 * 1000.0 / SAMPLE_RATE as f64),
+                .then(|| buffer_frames as f64 * 1000.0 / self.meta.session_rate as f64),
             stream_latency_ms: (latency_hns > 0).then(|| latency_hns as f64 / 10_000.0),
             mmcss_registered: self.mmcss_registered.load(Relaxed),
-            requested_format: CANONICAL_FORMAT_DESC,
+            requested_format: format_desc(self.meta.session_rate),
             mix_format: self.mix_format.get().cloned(),
             ring_occupancy_frames: ring.map(|r| r.available_frames() as u32),
-            ring_occupancy_ms: ring.map(|r| frames_to_ms(r.available_frames())),
+            ring_occupancy_ms: ring
+                .map(|r| frames_to_ms_at(self.meta.session_rate, r.available_frames())),
             ring_pushed_frames: ring.map(|r| r.pushed_frames()),
             ring_popped_frames: ring.map(|r| r.popped_frames()),
             ring_overflow_frames: ring.map(|r| r.overflow_frames()),
@@ -439,7 +442,7 @@ fn run_stream(
         32,
         32,
         SampleType::Float,
-        SAMPLE_RATE as usize,
+        shared.meta.session_rate as usize,
         CHANNELS,
         None,
     );
@@ -501,7 +504,7 @@ fn run_stream(
                 ring,
                 in_buf: vec![0.0; SCRATCH_FRAMES * CHANNELS],
                 resampler: LinearResampler::new(SCRATCH_FRAMES),
-                drift: DriftController::new(DRIFT_TARGET_MS),
+                drift: DriftController::new(DRIFT_TARGET_MS, shared.meta.session_rate),
             }),
         ),
     };
@@ -677,7 +680,7 @@ fn run_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio::format::FRAME_BYTES;
+    use crate::audio::format::{CANONICAL_FORMAT_DESC, FRAME_BYTES, SAMPLE_RATE};
 
     fn meta() -> OutputMeta {
         OutputMeta {
@@ -686,6 +689,7 @@ mod tests {
             endpoint_name: "Speakers".into(),
             bus_label: "Wired".into(),
             profile_label: None,
+            session_rate: SAMPLE_RATE,
         }
     }
 

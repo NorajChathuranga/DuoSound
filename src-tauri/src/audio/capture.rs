@@ -27,7 +27,8 @@ use wasapi::{
 };
 
 use super::format::{
-    frames_to_bytes, shared_buffer_hns, CANONICAL_FORMAT_DESC, CHANNELS, FRAME_BYTES, SAMPLE_RATE,
+    format_desc, frames_to_bytes, pick_session_rate, shared_buffer_hns, CHANNELS, FRAME_BYTES,
+    SAMPLE_RATE,
 };
 use super::mmcss::{enter_pro_audio, leave_pro_audio};
 use super::ring::SpscRing;
@@ -103,6 +104,9 @@ pub struct CaptureShared {
     started: AtomicBool,
     finished: AtomicBool,
     failed: AtomicBool,
+    /// Session sample rate: the loopback source's native mix rate when it is
+    /// usable, otherwise the canonical 48 kHz.
+    sample_rate: AtomicU32,
     packets: AtomicU64,
     frames_captured: AtomicU64,
     silent_packets: AtomicU64,
@@ -137,7 +141,8 @@ pub struct CaptureStatus {
     pub wait_errors: u64,
     pub buffer_frames: u32,
     pub mmcss_registered: bool,
-    pub requested_format: &'static str,
+    pub requested_format: String,
+    pub sample_rate: u32,
     pub error: Option<String>,
 }
 
@@ -148,6 +153,7 @@ impl CaptureShared {
             started: AtomicBool::new(false),
             finished: AtomicBool::new(false),
             failed: AtomicBool::new(false),
+            sample_rate: AtomicU32::new(SAMPLE_RATE),
             packets: AtomicU64::new(0),
             frames_captured: AtomicU64::new(0),
             silent_packets: AtomicU64::new(0),
@@ -158,6 +164,16 @@ impl CaptureShared {
             mmcss_registered: AtomicBool::new(false),
             error: OnceLock::new(),
         }
+    }
+
+    /// The sample rate the capture stream is delivering (set once the capture
+    /// thread has opened the loopback client).
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate.load(Relaxed)
+    }
+
+    fn set_sample_rate(&self, rate: u32) {
+        self.sample_rate.store(rate, Relaxed);
     }
 
     pub fn is_active(&self) -> bool {
@@ -172,6 +188,7 @@ impl CaptureShared {
         let started = self.started.load(Relaxed);
         let finished = self.finished.load(Relaxed);
         let frames_captured = self.frames_captured.load(Relaxed);
+        let sample_rate = self.sample_rate();
         CaptureStatus {
             kind: self.meta.request.kind(),
             description: self.meta.description.clone(),
@@ -185,14 +202,15 @@ impl CaptureShared {
             active: started && !finished,
             packets: self.packets.load(Relaxed),
             frames_captured,
-            seconds_captured: frames_captured as f64 / SAMPLE_RATE as f64,
+            seconds_captured: frames_captured as f64 / sample_rate as f64,
             silent_packets: self.silent_packets.load(Relaxed),
             discontinuity_packets: self.discontinuity_packets.load(Relaxed),
             read_errors: self.read_errors.load(Relaxed),
             wait_errors: self.wait_errors.load(Relaxed),
             buffer_frames: self.buffer_frames.load(Relaxed),
             mmcss_registered: self.mmcss_registered.load(Relaxed),
-            requested_format: CANONICAL_FORMAT_DESC,
+            requested_format: format_desc(sample_rate),
+            sample_rate,
             error: self.error.get().cloned(),
         }
     }
@@ -270,6 +288,26 @@ fn capture_thread(
     shared.finished.store(true, Relaxed);
 }
 
+/// Build the capture request format for the loopback stream.
+///
+/// The session runs at the source's native mix rate when it is usable (the
+/// default for CD-quality 44.1 kHz sources and typical 48 kHz system mixes),
+/// so Windows does **not** resample the capture; only the sample format is
+/// converted to the canonical stereo `f32`. The chosen rate is also published
+/// on `shared` before the stream starts so the engine can open matched
+/// outputs with it.
+fn session_desired_waveformat(mix_rate: Option<u32>) -> WaveFormat {
+    let session_rate = pick_session_rate(mix_rate);
+    WaveFormat::new(
+        32,
+        32,
+        SampleType::Float,
+        session_rate as usize,
+        CHANNELS,
+        None,
+    )
+}
+
 fn run_capture(
     shared: &CaptureShared,
     rings: &[Arc<SpscRing>],
@@ -293,14 +331,12 @@ fn run_capture(
         }
     };
 
-    let desired = WaveFormat::new(
-        32,
-        32,
-        SampleType::Float,
-        SAMPLE_RATE as usize,
-        CHANNELS,
-        None,
-    );
+    let mix_rate = client
+        .get_mixformat()
+        .ok()
+        .map(|wave| wave.get_samplespersec());
+    let desired = session_desired_waveformat(mix_rate);
+    shared.set_sample_rate(pick_session_rate(mix_rate));
     // System loopback uses the default render endpoint's engine period
     // (typically 10 ms). Process loopback reports no device period; the period
     // is documented as irrelevant there, so the helper's 10 ms fallback is used.
@@ -435,6 +471,7 @@ fn run_capture(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::format::CANONICAL_FORMAT_DESC;
 
     #[test]
     fn request_serializes_with_a_type_tag() {
@@ -469,7 +506,28 @@ mod tests {
         assert!(!status.finished);
         assert_eq!(status.packets, 0);
         assert_eq!(status.requested_format, CANONICAL_FORMAT_DESC);
+        assert_eq!(status.sample_rate, SAMPLE_RATE);
+        assert_eq!(status.seconds_captured, 0.0);
         assert!(!shared.is_active());
         assert!(!shared.is_finished());
+    }
+
+    #[test]
+    fn session_format_uses_the_native_rate_when_usable() {
+        let fmt = session_desired_waveformat(None);
+        assert_eq!(fmt.get_samplespersec(), SAMPLE_RATE);
+        assert_eq!(fmt.get_nchannels(), 2);
+
+        let fmt = session_desired_waveformat(Some(44_100));
+        assert_eq!(fmt.get_samplespersec(), 44_100);
+    }
+
+    #[test]
+    fn capture_status_reports_the_session_rate_after_it_is_set() {
+        let shared = CaptureShared::new(CaptureMeta::system("id".into(), "Speakers".into()));
+        shared.set_sample_rate(96_000);
+        let status = shared.status();
+        assert_eq!(status.sample_rate, 96_000);
+        assert_eq!(status.requested_format, format_desc(96_000));
     }
 }

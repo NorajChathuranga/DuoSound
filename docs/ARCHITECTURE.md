@@ -34,7 +34,7 @@ Rust backend (src-tauri/src/)
   audio/
     devices.rs         typed endpoint model + validation (`validate_selection`)
     device_manager.rs  COM thread: MMDeviceEnumerator + IMMNotificationClient
-    format.rs          canonical format (48 kHz, stereo, interleaved f32)
+    format.rs          session format (stereo f32; native loopback rate, default 48 kHz)
     ring.rs            lock-free SPSC frame ring buffer
     gain.rs            per-output volume/mute/master + click-free gain ramp
     delay.rs           per-output delay line
@@ -198,11 +198,18 @@ emits privileged events.
 
 ## 6. Audio engine (Milestones 3, 4, 6)
 
-**Canonical format** (`audio/format.rs`): 48 000 Hz, 2 channels, interleaved `f32`
-(8 bytes per frame). Every stream requests it in shared mode with
-`AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
-AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY`, letting Windows convert to each endpoint's
-mix format (e.g. 44.1 kHz AirPods).
+**Session format** (`audio/format.rs`): a session is **stereo, interleaved `f32`** at a
+*session sample rate*. The default is 48 kHz (`SAMPLE_RATE`); when a sharing session
+starts, the capture thread reads the loopback source's mix rate and, if it is usable
+(8–192 kHz), runs the session at that **native rate** (`pick_session_rate`), so the
+capture is not resampled by Windows. Every stream requests its format in shared mode
+with `AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
+AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY`. Outputs open at the session rate: an endpoint
+whose own mix rate matches the session (typically 44.1 or 48 kHz Bluetooth Stereo)
+receives audio with **no rate conversion at all**; an endpoint with a different mix
+rate is converted by the Windows engine once, at the last hop. The old path converted
+twice (capture to 48 kHz, then render back to 44.1 kHz), which degraded quality
+compared with a direct Bluetooth connection — that double conversion is gone (D-018).
 
 **One session at a time.** `AudioEngine` owns either a test-tone session or a sharing
 session. `start_test_tone` and `start_sharing` validate the selection in Rust (at least
@@ -230,9 +237,11 @@ IDs are monotonic; a finished session is retained as `lastSession` for diagnosti
   invented.
 - **Per-frame DSP, preallocated, no locks/allocations/logging in the real-time loop:**
   delay line (`DelayLine`, 0–500 ms) → bounded drift resampler (`DriftController`,
-  target 30 ms ring occupancy, dead band ±3 ms, max ±500 ppm, high-water 50 ms drop,
-  low-water 12 ms) → gain ramp (`GainRamp`, per-frame smoothing toward
-  `volume × master`, or 0 while muted) → peak tracking.
+  target 18 ms ring occupancy, dead band ±3 ms, max ±500 ppm, high-water 36 ms drop,
+  low-water 6 ms) → gain ramp (`GainRamp`, per-frame smoothing toward
+  `volume × master`, or 0 while muted) → peak tracking. Occupancy thresholds are
+  computed at the session rate; the 18 ms target keeps the software latency buffer to
+  ~two capture periods.
 - **Counters (atomics):** frames written, seconds rendered, underrun events, zero-filled
   frames, event timeouts, late events, empty events, write/wait errors, max event gap,
   buffer/stream latency reported by WASAPI, ring occupancy/pushed/popped/overflow,
@@ -261,7 +270,8 @@ the event stream keeps the UI current.
 ## 7. Capture, source discovery and feedback guard (Milestone 5)
 
 - `audio/capture.rs` supports two documented WASAPI loopback modes, both requested in
-  canonical 48 kHz stereo f32:
+  stereo f32 **at the source's native mix rate** (fallback 48 kHz:
+  `session_desired_waveformat` + `pick_session_rate`):
   - **Process loopback** (`CaptureRequest::Process { pid }`): `ActivateAudioInterfaceAsync`
     against the process loopback virtual device with `AudioClient::
     new_application_loopback_client(pid, true)` (Windows build ≥ 20348; this machine is
@@ -270,7 +280,9 @@ the event stream keeps the UI current.
     default render endpoint, capturing everything the Windows audio engine mixes there.
 - Captured packets are reinterpreted as `f32` frames, pushed into every selected output's
   ring, and counted (packets, frames, seconds, silent packets, discontinuity packets,
-  read/wait errors, buffer size, MMCSS registration). Capture requests its shared buffer
+  read/wait errors, buffer size, MMCSS registration). The chosen session rate is
+  published on `CaptureShared` before the stream starts so the engine opens matched
+  outputs at that rate. Capture requests its shared buffer
   from `get_device_period()` the same way as outputs (1–50 ms clamp, 10 ms fallback).
   Consecutive wait timeouts (50 × 100 ms = 5 s) end the capture stream as failed; render
   threads declare a failure after 30 × 100 ms = 3 s.
@@ -427,11 +439,13 @@ npm run tauri build                                # release exe + NSIS installe
 Automated tests (`AUTOMATED`) cover: structured errors, log level parsing/filter, event
 shape, gate summary, Bluetooth bus/profile classification by properties (synthetic
 property strings, never names), container/selection validation (including HFP rejection,
-single-output selection and BT + non-BT warning), canonical format helpers and
-device-period shared buffer selection, SPSC ring buffer (wrap, overflow, underrun,
-extents), gain ramp/control + delay line + tone/click generator, drift controller bounds
-and resampler, process tree helpers/top-level resolution, feedback-guard selection rules
-and leakage-warning text, leak record round-trip/merge and empty-list handling, engine
+single-output selection and BT + non-BT warning), session rate helpers (`pick_session_rate`
+native-keep/fallback, parametric `ms_to_frames_at`/`frames_to_ms_at`/`format_desc`, capture
+`session_desired_waveformat`), canonical format helpers and device-period shared buffer
+selection, SPSC ring buffer (wrap, overflow, underrun, extents), gain ramp/control + delay
+line + tone/click generator, drift controller bounds/rate-scaled thresholds and resampler,
+process tree helpers/top-level resolution, feedback-guard selection rules and
+leakage-warning text, leak record round-trip/merge and empty-list handling, engine
 idle/single-output status and role parsing, settings persistence (round-trip, corrupt
 file fallback) and `reconcile_outputs` (keep, clear, restore, conflict, HFP→Stereo
 remap), plus HFP error mapping. Run count is recorded in `docs/TESTING.md`.

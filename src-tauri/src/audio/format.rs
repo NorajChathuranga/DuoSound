@@ -1,11 +1,12 @@
 //! Canonical internal audio format and small conversion helpers.
 //!
-//! DuoSound processes audio as **48 kHz, stereo, interleaved `f32`**. Every
-//! WASAPI stream is opened in shared mode with `AUTOCONVERTPCM |
-//! SRC_DEFAULT_QUALITY`, so Windows converts between this canonical format and
-//! the endpoint mix format. No custom rate conversion is done for the output
-//! path; only the bounded drift resampler (see `synchronizer`) adjusts by a few
-//! hundred ppm.
+//! DuoSound processes audio as **stereo, interleaved `f32`** at a *session
+//! sample rate*. The canonical/default rate is **48 kHz**; when a loopback
+//! source reports a usable native rate, the session runs at that rate so the
+//! capture needs no Windows resample and matched endpoints (typically 44.1 or
+//! 48 kHz Bluetooth Stereo) get the audio with **no rate conversion at all**.
+//! Endpoints whose mix rate differs are converted by the Windows engine once,
+//! at the last hop.
 
 /// Canonical sample rate.
 pub const SAMPLE_RATE: u32 = 48_000;
@@ -19,19 +20,59 @@ pub const FRAME_BYTES: usize = SAMPLES_PER_FRAME * std::mem::size_of::<f32>();
 /// Human-readable canonical format, shown in diagnostics and docs.
 pub const CANONICAL_FORMAT_DESC: &str = "48000 Hz, 2 ch, 32-bit float, interleaved";
 
+/// Lower bound for rates accepted on the native (no-resample) path (Hz).
+const MIN_NATIVE_RATE: u32 = 8_000;
+/// Upper bound for rates accepted on the native path (Hz).
+const MAX_NATIVE_RATE: u32 = 192_000;
+
+/// Whether a sample rate is a usable loopback/session rate.
+pub fn is_usable_rate(rate: u32) -> bool {
+    (MIN_NATIVE_RATE..=MAX_NATIVE_RATE).contains(&rate)
+}
+
+/// Pick the session sample rate from a loopback mix-format rate.
+///
+/// A usable source rate is kept so the capture stream needs no Windows
+/// resample; abnormal or missing rates fall back to the canonical 48 kHz.
+pub fn pick_session_rate(mix_rate: Option<u32>) -> u32 {
+    match mix_rate {
+        Some(rate) if is_usable_rate(rate) => rate,
+        _ => SAMPLE_RATE,
+    }
+}
+
 /// Convert a frame count to bytes.
 pub const fn frames_to_bytes(frames: usize) -> usize {
     frames * FRAME_BYTES
 }
 
-/// Convert a frame count to milliseconds.
+/// Convert a frame count to milliseconds at the canonical rate.
+///
+/// Only used by unit tests; live code converts at the actual session rate via
+/// [`frames_to_ms_at`].
+#[cfg(test)]
 pub fn frames_to_ms(frames: usize) -> f64 {
-    frames as f64 * 1000.0 / SAMPLE_RATE as f64
+    frames_to_ms_at(SAMPLE_RATE, frames)
 }
 
-/// Convert milliseconds to a frame count (rounded down).
+/// Convert milliseconds to a frame count (rounded down) at the canonical rate.
 pub fn ms_to_frames(ms: f64) -> usize {
-    (ms.max(0.0) * SAMPLE_RATE as f64 / 1000.0) as usize
+    ms_to_frames_at(SAMPLE_RATE, ms)
+}
+
+/// Convert a frame count to milliseconds at an arbitrary rate.
+pub fn frames_to_ms_at(rate: u32, frames: usize) -> f64 {
+    frames as f64 * 1000.0 / rate as f64
+}
+
+/// Convert milliseconds to a frame count (rounded down) at an arbitrary rate.
+pub fn ms_to_frames_at(rate: u32, ms: f64) -> usize {
+    (ms.max(0.0) * rate as f64 / 1000.0) as usize
+}
+
+/// Human-readable description of a session format (stereo float at `rate`).
+pub fn format_desc(rate: u32) -> String {
+    format!("{rate} Hz, 2 ch, 32-bit float, interleaved")
 }
 
 /// Clamp a requested linear volume to the supported range.
@@ -113,6 +154,29 @@ mod tests {
         assert_eq!(ms_to_frames(1000.0), 48_000);
         assert_eq!(ms_to_frames(10.0), 480);
         assert!((frames_to_ms(480) - 10.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn rate_helpers_are_parametric_and_round_trip() {
+        assert_eq!(ms_to_frames_at(44_100, 10.0), 441);
+        assert_eq!(ms_to_frames_at(96_000, 10.0), 960);
+        assert!((frames_to_ms_at(96_000, 960) - 10.0).abs() < 1e-9);
+        assert_eq!(
+            format_desc(44_100),
+            "44100 Hz, 2 ch, 32-bit float, interleaved"
+        );
+        assert_eq!(format_desc(SAMPLE_RATE), CANONICAL_FORMAT_DESC);
+    }
+
+    #[test]
+    fn session_rate_picks_native_or_falls_back_to_canonical() {
+        assert_eq!(pick_session_rate(Some(44_100)), 44_100);
+        assert_eq!(pick_session_rate(Some(48_000)), 48_000);
+        assert_eq!(pick_session_rate(Some(96_000)), 96_000);
+        assert_eq!(pick_session_rate(Some(0)), SAMPLE_RATE);
+        assert_eq!(pick_session_rate(Some(1_000)), SAMPLE_RATE);
+        assert_eq!(pick_session_rate(Some(200_000)), SAMPLE_RATE);
+        assert_eq!(pick_session_rate(None), SAMPLE_RATE);
     }
 
     #[test]

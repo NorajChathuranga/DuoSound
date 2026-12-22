@@ -230,6 +230,8 @@ export interface CaptureStatus {
   bufferFrames: number;
   mmcssRegistered: boolean;
   requestedFormat: string;
+  /** Session sample rate: the loopback source's native rate, else 48 kHz. */
+  sampleRate: number;
   error: string | null;
 }
 

@@ -9,21 +9,24 @@
 //!
 //! This is deliberately modest: Bluetooth transmission and earbud-internal
 //! delay are invisible to WASAPI, so the goal is bounded buffers and stable
-//! playback, not a claim about exact in-ear timing.
+//! playback, not a claim about exact in-ear timing. The occupancy target is
+//! kept low (18 ms) so the software delay the app adds is minimal.
 
-use super::format::ms_to_frames;
+use super::format::ms_to_frames_at;
 
 /// Maximum adaptive correction (parts per million).
 pub const MAX_CORRECTION_PPM: f64 = 500.0;
 /// Occupancy dead band around the target (milliseconds).
 const DEAD_BAND_MS: f64 = 3.0;
 /// Occupancy above target + this triggers a frame drop (milliseconds).
-const HIGH_WATER_MS: f64 = 50.0;
+const HIGH_WATER_MS: f64 = 36.0;
 /// Occupancy below this is an underrun risk (milliseconds).
-const LOW_WATER_MS: f64 = 12.0;
+const LOW_WATER_MS: f64 = 6.0;
 
 /// Drift controller state, owned by one output thread.
 pub struct DriftController {
+    /// Session sample rate; the ring-occupancy thresholds are in that rate.
+    rate: u32,
     target_frames: f64,
     ratio: f64,
     correction_ppm: f64,
@@ -31,9 +34,10 @@ pub struct DriftController {
 }
 
 impl DriftController {
-    pub fn new(target_ms: f64) -> Self {
+    pub fn new(target_ms: f64, rate: u32) -> Self {
         Self {
-            target_frames: ms_to_frames(target_ms.max(10.0)) as f64,
+            rate,
+            target_frames: ms_to_frames_at(rate, target_ms.max(10.0)) as f64,
             ratio: 1.0,
             correction_ppm: 0.0,
             emergency_drop_frames: 0,
@@ -55,8 +59,8 @@ impl DriftController {
         let occupancy = occupancy_frames as f64;
         let error = occupancy - self.target_frames;
 
-        let high_water = self.target_frames + ms_to_frames(HIGH_WATER_MS) as f64;
-        let low_water = ms_to_frames(LOW_WATER_MS) as f64;
+        let high_water = self.target_frames + ms_to_frames_at(self.rate, HIGH_WATER_MS) as f64;
+        let low_water = ms_to_frames_at(self.rate, LOW_WATER_MS) as f64;
 
         if occupancy > high_water {
             // Drop the excess (keep at least the low-water mark) so latency
@@ -76,7 +80,7 @@ impl DriftController {
             return self.ratio;
         }
 
-        if error.abs() <= ms_to_frames(DEAD_BAND_MS) as f64 {
+        if error.abs() <= ms_to_frames_at(self.rate, DEAD_BAND_MS) as f64 {
             // Inside the dead band, return slowly to nominal.
             self.ratio += (1.0 - self.ratio) * 0.05;
             self.correction_ppm = (self.ratio - 1.0) * 1e6;
@@ -169,6 +173,7 @@ impl LinearResampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::format::ms_to_frames;
 
     fn ramp(frames: usize) -> Vec<f32> {
         (0..frames)
@@ -229,7 +234,7 @@ mod tests {
 
     #[test]
     fn controller_drains_an_overfull_buffer() {
-        let mut controller = DriftController::new(50.0);
+        let mut controller = DriftController::new(50.0, 48_000);
         let ratio = controller.observe(ms_to_frames(50.0) + ms_to_frames(100.0));
         // Above the high-water mark the controller drops the excess directly
         // (sample-slip fallback) instead of resampling.
@@ -241,7 +246,7 @@ mod tests {
 
     #[test]
     fn controller_fills_an_underfull_buffer() {
-        let mut controller = DriftController::new(50.0);
+        let mut controller = DriftController::new(50.0, 48_000);
         let ratio = controller.observe(ms_to_frames(4.0));
         assert!(ratio < 1.0);
         assert!(controller.correction_ppm() < 0.0);
@@ -249,7 +254,7 @@ mod tests {
 
     #[test]
     fn controller_is_near_nominal_inside_the_dead_band() {
-        let mut controller = DriftController::new(50.0);
+        let mut controller = DriftController::new(50.0, 48_000);
         let ratio = controller.observe(ms_to_frames(50.0));
         assert!((ratio - 1.0).abs() < 1e-9);
         assert_eq!(controller.take_emergency_drop(), 0);
@@ -257,8 +262,17 @@ mod tests {
 
     #[test]
     fn correction_never_exceeds_the_ppm_bound() {
-        let mut controller = DriftController::new(50.0);
+        let mut controller = DriftController::new(50.0, 48_000);
         let ratio = controller.observe(ms_to_frames(45.0));
         assert!((ratio - 1.0).abs() <= MAX_CORRECTION_PPM * 1e-6 + 1e-12);
+    }
+
+    #[test]
+    fn thresholds_scale_with_the_session_rate() {
+        // 18 ms at 44.1 kHz is ~793 frames; the same time at 96 kHz is 1728.
+        let low = DriftController::new(18.0, 44_100);
+        assert_eq!(low.target_frames, 793.0);
+        let high = DriftController::new(18.0, 96_000);
+        assert_eq!(high.target_frames, 1728.0);
     }
 }

@@ -1,6 +1,6 @@
 # DuoSound — Testing
 
-Status date: 2026-12-22.
+Status date: 2026-12-23.
 
 Evidence labels: `VERIFIED-HW` observed on this physical machine during a recorded run ·
 `AUTOMATED` passed by automated tests needing no audio hardware · `SIMULATED` passed only
@@ -25,14 +25,14 @@ npm run typecheck
 npm run build
 ```
 
-Last recorded result (2026-12-22, after the earbud-only fix in D-017; the earlier
-2026-12-21 result was 82 passed):
+Last recorded result (2026-12-23, after the D-017 earbud-only fix and the D-018
+native-rate/low-latency pass; the 2026-12-21 result was 82 passed):
 
 | Check | Result | Evidence |
 | --- | --- | --- |
 | `cargo fmt` | applied, no diff outstanding | `AUTOMATED` |
 | `cargo clippy --all-targets -- -D warnings` | clean (no warnings) | `AUTOMATED` |
-| `cargo test` | **97 passed, 0 failed** (unit tests; binary + doc-test targets 0) | `AUTOMATED` |
+| `cargo test` | **102 passed, 0 failed** (unit tests; binary + doc-test targets 0) | `AUTOMATED` |
 | `npm run typecheck` (`tsc --noEmit`) | pass | `AUTOMATED` |
 | `npm run build` (`tsc --noEmit && vite build`) | pass (`dist/assets/index-DxiKpnAP.js` 319.85 kB / `index-C_0qajRP.css` 40.57 kB before gzip) | `AUTOMATED` |
 | `npm run tauri build` | release `src-tauri\target\release\duosound.exe` + NSIS installer `src-tauri\target\release\bundle\nsis\DuoSound_0.1.0_x64-setup.exe` (2.54 MiB, unsigned) built 2026-12-23 | `AUTOMATED` |
@@ -51,13 +51,19 @@ What the automated tests cover (all pure logic with synthetic data — no real e
 - Canonical format helpers (frame/byte/ms conversion, peak/dBFS, clamping) and
   `shared_buffer_hns` (device default period, min-period floor, 1–50 ms clamp, 10 ms
   fallback).
+- **Session rate (D-018):** `pick_session_rate` keeps a usable native loopback rate and
+  falls back to 48 kHz for abnormal/missing rates; parametric
+  `ms_to_frames_at` / `frames_to_ms_at` / `format_desc`; capture
+  `session_desired_waveformat` chooses the native rate (44.1 kHz in tests) and the
+  canonical default; `CaptureStatus.sampleRate` reflects the session rate.
 - SPSC ring buffer: wrap, full/overflow accounting, empty/underrun accounting, monotonic
   frame counters.
 - Per-output controls: gain ramp smoothing/click-free behaviour, volume clamp, delay line
   and delay frame limits.
 - Signal generators: sine tone frequency/amplitude/fade-in, click track burst cadence.
 - Synchronizer: drift controller bounds (±500 ppm), hysteresis/dead band, high-water
-  drop fallback, linear resampler ratio/placement.
+  drop fallback, linear resampler ratio/placement, thresholds scaling with the session
+  rate (18 ms @ 44.1 kHz ≈ 793 frames; @ 96 kHz = 1728).
 - Process helpers: tree walking, descendant checks, top-level process resolution for
   browser helper processes.
 - Feedback guard rules: selection membership (one or two outputs), system-source refusal
@@ -191,10 +197,19 @@ master volume back to 1.0, last source cleared; preferred outputs left selected)
 
 | Area | Observation | Evidence |
 | --- | --- | --- |
-| Automated checks | `cargo fmt` clean, `cargo clippy --all-targets -- -D warnings` clean, `cargo check --all-targets` clean, `cargo test` **97 passed / 0 failed**, `npx tsc --noEmit` pass, `npm run build` pass, release `npx tauri build` rebuilt `duosound.exe` + NSIS installer. Covers single-output selection/engine status, HFP rejection (`hands_free_not_supported`) and HFP→Stereo remap in `reconcile_outputs`, `shared_buffer_hns` device-period clamp, leakage-warning helpers, leak-mute recovery-record round-trip/merge/dedupe/empty list. | `AUTOMATED` |
+| Automated checks | `cargo fmt` clean, `cargo clippy --all-targets -- -D warnings` clean, `cargo check --all-targets` clean, `cargo test` **102 passed / 0 failed**, `npx tsc --noEmit` pass, `npm run build` pass. Covers single-output selection/engine status, HFP rejection (`hands_free_not_supported`) and HFP→Stereo remap in `reconcile_outputs`, `shared_buffer_hns` device-period clamp, session-rate helpers (`pick_session_rate`, `session_desired_waveformat`, rate-scaled drift thresholds), leakage-warning helpers, leak-mute recovery-record round-trip/merge/dedupe/empty list. | `AUTOMATED` |
 | System-loopback capture while the default render endpoint is muted (temporary probe example, compiled/run then deleted) | Default endpoint `Speakers (Realtek(R) Audio)`, original mute state `false`. A 440 Hz tone was rendered and system loopback captured in shared mode: unmuted 38 400 frames peak 0.39634; after documented `IAudioEndpointVolume::SetMute(true)` 38 400 frames peak 0.46313 (capture continues non-silent); after restoring `SetMute(false)` 24 000 frames peak 0.44748. A repeat run ended with the same restore and peak values 0.50660 / 0.64343 / 0.50660 (approx.) and the endpoint confirmed unmuted. | `VERIFIED-HW` for this Realtek default endpoint only; process-loopback capture under endpoint mute `UNVERIFIED`; other drivers/endpoints `UNVERIFIED` |
 | Bluetooth earbud playback (earbuds-only selection, latency, sound quality, speaker silence, HFP behaviour in UI) | No Bluetooth earbuds were connected to the development machine during this session, so none of this was reproduced or heard. The 2026-12-22 UI/command changes were not re-run over CDP either. | `UNVERIFIED` — requires the user to test with real earbuds (H-02, H-03, H-04, H-18, H-20, H-21) |
 
 Live device state during the probe: default render endpoint `Speakers (Realtek(R) Audio)`
 (Realtek(R) Audio, HDAUDIO); no Bluetooth endpoint was active. No DuoSound process was
 running and the app data directories did not yet exist at inspection time.
+
+### 5.3 Native-rate quality / latency pass (2026-12-23, D-018)
+
+| Area | Observation | Evidence |
+| --- | --- | --- |
+| Automated checks | `cargo fmt` clean, `cargo clippy --all-targets -- -D warnings` clean, `cargo check --all-targets` clean, `cargo test` **102 passed / 0 failed** (new: `pick_session_rate` keep/fallback cases, `ms_to_frames_at` / `frames_to_ms_at` / `format_desc`, capture `session_desired_waveformat` at 44.1 kHz plus canonical default, `CaptureStatus.sampleRate`, drift thresholds scaling with the session rate), `npx tsc --noEmit` pass, `npm run build` pass, `npm run tauri build` release rebuilt. | `AUTOMATED` |
+| Sessions run at the loopback source's native rate | Code + unit tests only. Capture now reads the loopback `GetMixFormat` rate; outputs open at that rate, so a 44.1 kHz source to a 44.1 kHz earbud (AirPods Pro mix 44.1 kHz) is delivered with **no Windows rate conversion** (previously 44.1 → 48 → 44.1, a double resample DuoSound added on top of the A2DP encode). | Code `AUTOMATED`; audible result `UNVERIFIED` on hardware |
+| Software latency target tightened 30→18 ms (high-water 50→36 ms, low-water 12→6 ms) | Constant changes + unit tests; underrun behaviour at the tighter target on real A2DP links is not measured. If stutter appears, relax `DRIFT_TARGET_MS` / `HIGH_WATER_MS` / `LOW_WATER_MS`. | `UNVERIFIED` by ear |
+| Audible quality / delay vs a normal Bluetooth connection | Not tested — no BT earbuds were connected during this session. DuoSound cannot remove A2DP transport delay (~100–250 ms) or raise the codec quality above what Windows provides for any Bluetooth playback; it now only removes its own double resample and keeps its own buffer to ~18 ms. | `UNVERIFIED` — test with real earbuds (H-03, H-04, H-13, H-14, H-20) |

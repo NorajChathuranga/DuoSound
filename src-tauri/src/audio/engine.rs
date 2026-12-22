@@ -23,7 +23,7 @@ use tauri::{AppHandle, Emitter, Manager};
 
 use super::capture::{spawn_capture, CaptureMeta, CaptureRequest, CaptureShared, CaptureStatus};
 use super::devices::{validate_selection, DeviceSnapshot, OutputSelection, SelectionError};
-use super::format::{ms_to_frames, CANONICAL_FORMAT_DESC, CHANNELS, SAMPLE_RATE};
+use super::format::{ms_to_frames_at, CANONICAL_FORMAT_DESC, CHANNELS, SAMPLE_RATE};
 use super::leak::{self, LeakMute};
 use super::output::{
     spawn_output, OutputMeta, OutputSettings, OutputShared, OutputSource, OutputStatus,
@@ -462,7 +462,7 @@ impl AudioEngine {
             channels: CHANNELS,
             notes: vec![
                 "Streams are shared-mode, event-driven WASAPI (AUDCLNT_STREAMFLAGS_EVENTCALLBACK + AUTOCONVERTPCM + SRC_DEFAULT_QUALITY).",
-                "Canonical format is 48 kHz stereo interleaved f32; Windows converts to the endpoint mix format.",
+                "Loopback sharing runs at the source's native sample rate (fallback 48 kHz); outputs matched to that rate need no rate conversion, so only endpoints with a different mix rate are resampled (by Windows, once, at the last hop).",
                 "WASAPI buffer/latency values are software values and are not the true ear-to-ear delay (Bluetooth transport and earbud latency are invisible to WASAPI).",
                 "Bluetooth Hands-Free (HFP) endpoints are never opened; only active Stereo (A2DP) endpoints are accepted for Bluetooth.",
                 "Bluetooth capture/microphone endpoints are never opened; only documented loopback streams are used.",
@@ -537,6 +537,7 @@ impl AudioEngine {
                 &endpoint.name,
                 &endpoint.bus_label,
                 endpoint.profile_label.as_deref(),
+                SAMPLE_RATE,
             );
             outputs_shared.push(Self::output_shared(&inner, index, meta, None));
         }
@@ -705,22 +706,22 @@ impl AudioEngine {
         };
 
         let stop = Arc::new(AtomicBool::new(false));
-        let mut outputs_shared: Vec<Arc<OutputShared>> = Vec::new();
-        let mut rings: Vec<Arc<SpscRing>> = Vec::new();
         let roles = selected_roles(selection);
-        for (index, role) in roles.iter().copied() {
+        // Resolve the selected endpoints first so selection errors surface
+        // before any thread starts. The rings must exist before the capture
+        // thread pushes frames, and the output threads are created only after
+        // the capture thread reports its native loopback sample rate.
+        let mut endpoints: Vec<(String, String, String, Option<String>)> = Vec::new();
+        let mut rings: Vec<Arc<SpscRing>> = Vec::new();
+        for (_, role) in roles.iter().copied() {
             let endpoint = selected_endpoint(snapshot, selection, role)?;
-            let ring = Arc::new(SpscRing::new(RING_CAPACITY_FRAMES));
-            let meta = meta_for(
-                role,
-                &endpoint.id,
-                &endpoint.name,
-                &endpoint.bus_label,
-                endpoint.profile_label.as_deref(),
-            );
-            let shared = Self::output_shared(&inner, index, meta, Some(Arc::clone(&ring)));
-            outputs_shared.push(shared);
-            rings.push(ring);
+            endpoints.push((
+                endpoint.id.clone(),
+                endpoint.name.clone(),
+                endpoint.bus_label.clone(),
+                endpoint.profile_label.clone(),
+            ));
+            rings.push(Arc::new(SpscRing::new(RING_CAPACITY_FRAMES)));
         }
 
         // 1. Capture thread.
@@ -740,8 +741,13 @@ impl AudioEngine {
             return Err(AppError::Capture(error));
         }
 
+        // The capture thread set the native loopback sample rate before
+        // starting; matched outputs render at that rate with no Windows
+        // resampling. Unusable rates fell back to the canonical 48 kHz.
+        let session_rate = capture_shared.sample_rate();
+
         // 2. Prime the rings so the outputs do not start into an empty buffer.
-        let target_frames = ms_to_frames(DRIFT_TARGET_MS);
+        let target_frames = ms_to_frames_at(session_rate, DRIFT_TARGET_MS);
         let deadline = Instant::now() + CAPTURE_PRIME_TIMEOUT;
         while Instant::now() < deadline
             && !capture_shared.is_finished()
@@ -752,7 +758,21 @@ impl AudioEngine {
             thread::sleep(Duration::from_millis(5));
         }
 
-        // 3. Output threads.
+        // 3. Output threads. Outputs are opened at the session rate; endpoints
+        // whose own mix rate matches then need no rate conversion at all.
+        let mut outputs_shared: Vec<Arc<OutputShared>> = Vec::new();
+        for (((index, role), (id, name, bus, profile)), ring) in
+            roles.iter().copied().zip(endpoints).zip(rings.iter())
+        {
+            let meta = meta_for(role, &id, &name, &bus, profile.as_deref(), session_rate);
+            outputs_shared.push(Self::output_shared(
+                &inner,
+                index,
+                meta,
+                Some(Arc::clone(ring)),
+            ));
+        }
+
         let mut joins: Vec<JoinHandle<()>> = Vec::new();
         let mut receivers: Vec<(&'static str, Receiver<Result<(), String>>)> = Vec::new();
         for (((_, role), shared), ring) in roles
@@ -1017,6 +1037,7 @@ fn meta_for(
     endpoint_name: &str,
     bus_label: &str,
     profile_label: Option<&str>,
+    session_rate: u32,
 ) -> OutputMeta {
     OutputMeta {
         role,
@@ -1024,6 +1045,7 @@ fn meta_for(
         endpoint_name: endpoint_name.to_string(),
         bus_label: bus_label.to_string(),
         profile_label: profile_label.map(str::to_string),
+        session_rate,
     }
 }
 
@@ -1115,10 +1137,11 @@ fn idle_status(
                     &endpoint.name,
                     &endpoint.bus_label,
                     endpoint.profile_label.as_deref(),
+                    SAMPLE_RATE,
                 ),
-                None => meta_for(role, id, "Unavailable endpoint", "", None),
+                None => meta_for(role, id, "Unavailable endpoint", "", None, SAMPLE_RATE),
             },
-            None => meta_for(role, id, "Selected endpoint", "", None),
+            None => meta_for(role, id, "Selected endpoint", "", None, SAMPLE_RATE),
         };
         let shared = AudioEngine::output_shared(inner, index, meta, None);
         outputs.push(shared.status());
@@ -1284,7 +1307,7 @@ fn spawn_coordinator(app: AppHandle, core: Arc<SessionCore>) -> JoinHandle<()> {
 mod tests {
     use super::*;
     use crate::audio::devices::{build_device, Defaults};
-    use crate::audio::format::frames_to_ms;
+    use crate::audio::format::{frames_to_ms, ms_to_frames};
 
     fn snapshot() -> DeviceSnapshot {
         let defaults = Defaults::default();
