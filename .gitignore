@@ -1,0 +1,10 @@
+/target/
+Cargo.lock
+spike/reports/
+*.log
+node_modules/
+dist/
+src-tauri/target/
+spike/target/
+src-tauri/gen/
+*.tsbuildinfo

@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Minimum capability set for the main DuoSound window: core defaults only (no filesystem, shell, HTTP or opener permissions yet).",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

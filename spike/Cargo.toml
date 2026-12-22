@@ -1,0 +1,41 @@
+[package]
+name = "duosound-spike"
+version = "0.1.0"
+edition = "2021"
+description = "Throwaway feasibility spike for DuoSound (Milestone 0A): two simultaneous WASAPI render streams."
+license = "MIT"
+
+[[bin]]
+name = "duosound-spike"
+path = "src/main.rs"
+
+[dependencies]
+wasapi = "0.28.0"
+windows = { version = "0.62.2", features = [
+    "Foundation",
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_Devices_Properties",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Devices_Bluetooth",
+    "Devices_Enumeration",
+] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+anyhow = "1"
+ctrlc = "3"
+
+[profile.release]
+opt-level = 2
+debug = false
